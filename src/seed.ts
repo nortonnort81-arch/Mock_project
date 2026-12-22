@@ -1,4 +1,4 @@
-import { randomBytes, scryptSync } from "node:crypto";
+import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import type { Db } from "./db.ts";
 
 const PRODUCTS = [
@@ -14,6 +14,13 @@ const SIZES = [["Small", 0], ["Medium", 200], ["Large", 400]] as const;
 export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex");
   return `${salt}:${scryptSync(password, salt, 32).toString("hex")}`;
+}
+
+export function verifyPassword(password: string, stored: string): boolean {
+  const [salt, hash] = stored.split(":");
+  const got = scryptSync(password, salt, 32);
+  const want = Buffer.from(hash, "hex");
+  return got.length === want.length && timingSafeEqual(got, want);
 }
 
 // Idempotent: every insert is skipped if the row already exists.

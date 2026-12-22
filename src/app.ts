@@ -1,4 +1,7 @@
+import { randomBytes } from "node:crypto";
 import type { Db } from "./db.ts";
+import { readSession, sign } from "./auth.ts";
+import { hashPassword, verifyPassword } from "./seed.ts";
 
 type Row = { id: number; name: string; image: string };
 type ProductRow = Row & { description: string };
@@ -14,7 +17,19 @@ const html = (body: string, status = 200) =>
     headers: { "content-type": "text/html; charset=utf-8" },
   });
 
-export function createApp(db: Db) {
+const COOKIE = "HttpOnly; SameSite=Lax; Path=/";
+// 303 back to the shop, setting (or clearing) the session cookie.
+const home = (cookie: string) => new Response(null, { status: 303, headers: { location: "/", "set-cookie": cookie } });
+const DUMMY_HASH = hashPassword("not-a-real-password");
+
+const authForm = (kind: "signup" | "login", error = "", email = "") =>
+  `<h1>${kind === "signup" ? "Sign up" : "Log in"}</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/${kind}"><label>Email <input type="email" name="email" value="${esc(email)}" required autocomplete="email"></label><label>Password <input type="password" name="password" required${kind === "signup" ? ' minlength="8"' : ""} autocomplete="${kind === "signup" ? "new-password" : "current-password"}"></label><button>${kind === "signup" ? "Sign up" : "Log in"}</button></form>`;
+
+export function createApp(db: Db, opts: { secret?: string } = {}) {
+  // shortcut: sessions are stateless (no expiry, logout only clears the browser's cookie); add a sessions table to revoke.
+  // shortcut: random secret per process means logins reset on restart; set SESSION_SECRET to keep them.
+  const secret = opts.secret ?? process.env.SESSION_SECRET ?? randomBytes(32).toString("hex");
+
   const variantsOf = (id: number) =>
     db
       .prepare("SELECT size, price, stock FROM variants WHERE product_id = ? ORDER BY CASE size WHEN 'Small' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END")
@@ -29,24 +44,52 @@ export function createApp(db: Db) {
   return {
     async fetch(req: Request): Promise<Response> {
       const { pathname } = new URL(req.url);
+      const userId = readSession(secret, req.headers.get("cookie"));
+      const user = userId && (db.prepare("SELECT id, email FROM users WHERE id = ?").get(userId) as { id: number; email: string } | undefined);
+      const page = (body: string, status?: number) =>
+        html(`<nav>${user ? `${esc(user.email)} <form method="post" action="/logout" style="display:inline"><button>Log out</button></form>` : '<a href="/login">Log in</a> <a href="/signup">Sign up</a>'}</nav>${body}`, status);
+      if (req.method === "POST" && pathname === "/signup") {
+        const form = new URLSearchParams(await req.text());
+        const email = (form.get("email") ?? "").trim().toLowerCase();
+        const password = form.get("password") ?? "";
+        if (!/^[^@\s]+@[^@\s]+$/.test(email)) return page(authForm("signup", "Enter a valid email address.", email), 400);
+        if (password.length < 8) return page(authForm("signup", "Password must be at least 8 characters.", email), 400);
+        if (db.prepare("SELECT 1 FROM users WHERE lower(email) = ?").get(email)) return page(authForm("signup", "That email is already registered. Try logging in.", email), 409);
+        const { lastInsertRowid } = db
+          .prepare("INSERT INTO users (email, password_hash, role) VALUES (?, ?, 'customer')")
+          .run(email, hashPassword(password));
+        return home(`session=${sign(secret, Number(lastInsertRowid))}; ${COOKIE}`);
+      }
+      if (req.method === "POST" && pathname === "/login") {
+        const form = new URLSearchParams(await req.text());
+        const row = db.prepare("SELECT id, password_hash FROM users WHERE lower(email) = ?").get((form.get("email") ?? "").trim().toLowerCase()) as { id: number; password_hash: string } | undefined;
+        // Unknown emails still pay for a hash, so response time does not reveal which emails exist.
+        const ok = verifyPassword(form.get("password") ?? "", row?.password_hash ?? DUMMY_HASH);
+        if (!row || !ok) return page(authForm("login", "Incorrect email or password."), 401);
+        return home(`session=${sign(secret, row.id)}; ${COOKIE}`);
+      }
+      if (req.method === "POST" && pathname === "/logout") {
+        return home(`session=; ${COOKIE}; Max-Age=0`);
+      }
+      if (req.method === "GET" && (pathname === "/signup" || pathname === "/login")) return page(authForm(pathname.slice(1) as "signup" | "login"));
       if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
       if (pathname === "/api/products") return Response.json(listProducts());
       if (pathname === "/") {
         const items = listProducts()
           .map((p) => `<li><a href="/products/${p.id}"><img src="${esc(p.image)}" alt="" width="120" height="120"><h2>${esc(p.name)}</h2></a><p>from ${money(p.fromPrice)}</p></li>`)
           .join("");
-        return html(`<h1>Mug Shop</h1><ul>${items}</ul>`);
+        return page(`<h1>Mug Shop</h1><ul>${items}</ul>`);
       }
-      const page = pathname.match(/^\/products\/([^/]+)$/);
-      if (page) {
-        const p = db.prepare("SELECT id, name, description, image FROM products WHERE id = ? AND archived = 0").get(/^\d+$/.test(page[1]) ? Number(page[1]) : -1) as ProductRow | undefined;
+      const product = pathname.match(/^\/products\/([^/]+)$/);
+      if (product) {
+        const p = db.prepare("SELECT id, name, description, image FROM products WHERE id = ? AND archived = 0").get(/^\d+$/.test(product[1]) ? Number(product[1]) : -1) as ProductRow | undefined;
         if (p) {
           const variantRows = variantsOf(p.id)
             .map((v) => `<label class="${v.stock ? "" : "soldout"}"><input type="radio" name="size" value="${esc(v.size)}"${v.stock ? "" : " disabled"}> <span>${esc(v.size)}</span> <span>${money(v.price)}</span>${v.stock ? "" : " <strong>Sold out</strong>"}</label>`)
             .join("");
-          return html(`<p><a href="/">&larr; Mug Shop</a></p><h1>${esc(p.name)}</h1><img src="${esc(p.image)}" alt="${esc(p.name)}" width="240" height="240"><p>${esc(p.description)}</p><form>${variantRows}</form>`);
+          return page(`<p><a href="/">&larr; Mug Shop</a></p><h1>${esc(p.name)}</h1><img src="${esc(p.image)}" alt="${esc(p.name)}" width="240" height="240"><p>${esc(p.description)}</p><form>${variantRows}</form>`);
         }
-        return html("<h1>Product not found</h1><p><a href=\"/\">Back to the shop</a></p>", 404);
+        return page("<h1>Product not found</h1><p><a href=\"/\">Back to the shop</a></p>", 404);
       }
       // Placeholder mug image, coloured by product position.
       const img = pathname.match(/^\/images\/([a-z-]+)\.svg$/);
