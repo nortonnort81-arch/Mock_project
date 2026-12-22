@@ -19,7 +19,9 @@ const html = (body: string, status = 200) =>
 
 const COOKIE = "HttpOnly; SameSite=Lax; Path=/";
 // 303 back to the shop, setting (or clearing) the session cookie.
-const home = (cookie: string) => new Response(null, { status: 303, headers: { location: "/", "set-cookie": cookie } });
+const home = (cookie: string, location = "/") => new Response(null, { status: 303, headers: { location, "set-cookie": cookie } });
+// Path prefix -> the only role allowed. Add new Customer/Admin routes under these prefixes.
+const GUARDS = [["/admin", "admin"], ["/cart", "customer"], ["/checkout", "customer"], ["/orders", "customer"]] as const;
 const DUMMY_HASH = hashPassword("not-a-real-password");
 
 const authForm = (kind: "signup" | "login", error = "", email = "") =>
@@ -45,7 +47,11 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
     async fetch(req: Request): Promise<Response> {
       const { pathname } = new URL(req.url);
       const userId = readSession(secret, req.headers.get("cookie"));
-      const user = userId && (db.prepare("SELECT id, email FROM users WHERE id = ?").get(userId) as { id: number; email: string } | undefined);
+      const user = userId && (db.prepare("SELECT id, email, role FROM users WHERE id = ?").get(userId) as { id: number; email: string; role: string } | undefined);
+      // Role guard for every method, before any route runs: 401 for visitors, 403 for the wrong role.
+      const requiredRole = GUARDS.find(([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`))?.[1];
+      if (requiredRole && !user) return new Response("Log in required", { status: 401 });
+      if (requiredRole && user && user.role !== requiredRole) return new Response("Forbidden", { status: 403 });
       const page = (body: string, status?: number) =>
         html(`<nav>${user ? `${esc(user.email)} <form method="post" action="/logout" style="display:inline"><button>Log out</button></form>` : '<a href="/login">Log in</a> <a href="/signup">Sign up</a>'}</nav>${body}`, status);
       if (req.method === "POST" && pathname === "/signup") {
@@ -62,17 +68,23 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       }
       if (req.method === "POST" && pathname === "/login") {
         const form = new URLSearchParams(await req.text());
-        const row = db.prepare("SELECT id, password_hash FROM users WHERE lower(email) = ?").get((form.get("email") ?? "").trim().toLowerCase()) as { id: number; password_hash: string } | undefined;
+        const row = db.prepare("SELECT id, password_hash, role FROM users WHERE lower(email) = ?").get((form.get("email") ?? "").trim().toLowerCase()) as { id: number; password_hash: string; role: string } | undefined;
         // Unknown emails still pay for a hash, so response time does not reveal which emails exist.
         const ok = verifyPassword(form.get("password") ?? "", row?.password_hash ?? DUMMY_HASH);
         if (!row || !ok) return page(authForm("login", "Incorrect email or password."), 401);
-        return home(`session=${sign(secret, row.id)}; ${COOKIE}`);
+        return home(`session=${sign(secret, row.id)}; ${COOKIE}`, row.role === "admin" ? "/admin" : "/");
       }
       if (req.method === "POST" && pathname === "/logout") {
         return home(`session=; ${COOKIE}; Max-Age=0`);
       }
       if (req.method === "GET" && (pathname === "/signup" || pathname === "/login")) return page(authForm(pathname.slice(1) as "signup" | "login"));
       if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
+      if (pathname === "/admin") {
+        const rows = (db.prepare("SELECT id, name, archived FROM products ORDER BY id").all() as { id: number; name: string; archived: number }[])
+          .map((p) => `<li>${esc(p.name)}${p.archived ? " <strong>Archived</strong>" : ""}</li>`)
+          .join("");
+        return page(`<h1>Products</h1><ul>${rows}</ul>`);
+      }
       if (pathname === "/api/products") return Response.json(listProducts());
       if (pathname === "/") {
         const items = listProducts()
