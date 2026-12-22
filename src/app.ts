@@ -176,6 +176,12 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         const { changes } = db.prepare("UPDATE products SET archived = ? WHERE id = ?").run(toggle[2] === "archive" ? 1 : 0, Number(toggle[1]));
         return changes ? home("", "/admin") : new Response("Not found", { status: 404 });
       }
+      const ship = pathname.match(/^\/admin\/orders\/(\d+)\/ship$/);
+      if (req.method === "POST" && ship) {
+        const id = Number(ship[1]);
+        if (db.prepare("UPDATE orders SET status = 'Shipped' WHERE id = ? AND status = 'Paid'").run(id).changes) return home("", `/admin/orders/${id}`);
+        return db.prepare("SELECT 1 FROM orders WHERE id = ?").get(id) ? new Response("Only a Paid Order can be shipped", { status: 409 }) : new Response("Not found", { status: 404 });
+      }
       if (req.method === "POST" && pathname.startsWith("/admin/products")) {
         if (!adminProduct && pathname !== "/admin/products") return new Response("Not found", { status: 404 });
         const id = !adminProduct || adminProduct[1] === "new" ? null : Number(adminProduct[1]);
@@ -216,11 +222,25 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         for (const v of variantsOf(p.id)) (vals[`price_${v.size}`] = (v.price / 100).toFixed(2)), (vals[`stock_${v.size}`] = String(v.stock));
         return productForm(p.id, vals);
       }
+      if (pathname === "/admin/orders") {
+        const os = db
+          .prepare("SELECT o.id, o.created_at, o.status, u.email, (SELECT SUM(unit_price * quantity) FROM order_lines WHERE order_id = o.id) total FROM orders o JOIN users u ON u.id = o.user_id ORDER BY o.id DESC")
+          .all() as { id: number; created_at: string; status: string; email: string; total: number }[];
+        return page(`<h1>Orders</h1>${os.length ? `<ul>${os.map((o) => `<li><a href="/admin/orders/${o.id}">Order #${o.id}</a> ${esc(o.email)} ${esc(o.created_at.slice(0, 10))} ${money(o.total)} ${esc(o.status)}</li>`).join("")}</ul>` : "<p>No Orders yet.</p>"}<p><a href="/admin">Back to Products</a></p>`);
+      }
+      const adminOrder = pathname.match(/^\/admin\/orders\/(\d+)$/);
+      if (adminOrder) {
+        const o = db.prepare("SELECT o.id, o.address, o.status, o.created_at, u.email FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = ?").get(Number(adminOrder[1])) as { id: number; address: string; status: string; created_at: string; email: string } | undefined;
+        if (!o) return new Response("Not found", { status: 404 });
+        const lines = db.prepare("SELECT name, size, unit_price, quantity FROM order_lines WHERE order_id = ?").all(o.id) as { name: string; size: string; unit_price: number; quantity: number }[];
+        const total = lines.reduce((s, l) => s + l.unit_price * l.quantity, 0);
+        return page(`<h1>Order #${o.id}</h1><p>${esc(o.email)} ${esc(o.created_at.slice(0, 10))} Status: ${esc(o.status)}</p><ul>${lines.map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.unit_price)} &times; ${l.quantity}</li>`).join("")}</ul><p>Total: ${money(total)}</p><p>Ships to: ${esc(o.address)}</p>${o.status === "Paid" ? `<form method="post" action="/admin/orders/${o.id}/ship"><button>Mark as Shipped</button></form>` : ""}<p><a href="/admin/orders">Back to Orders</a></p>`);
+      }
       if (pathname === "/admin") {
         const rows = (db.prepare("SELECT id, name, archived FROM products ORDER BY id").all() as { id: number; name: string; archived: number }[])
           .map((p) => `<li>${esc(p.name)}${p.archived ? " <strong>Archived</strong>" : ""} <a href="/admin/products/${p.id}">Edit</a> <form method="post" action="/admin/products/${p.id}/${p.archived ? "restore" : "archive"}" style="display:inline"><button>${p.archived ? "Restore" : "Archive"}</button></form></li>`)
           .join("");
-        return page(`<h1>Products</h1><ul>${rows}</ul><p><a href="/admin/products/new">New Product</a></p>`);
+        return page(`<h1>Products</h1><ul>${rows}</ul><p><a href="/admin/products/new">New Product</a> <a href="/admin/orders">Orders</a></p>`);
       }
       if (pathname === "/api/products") return Response.json(listProducts());
       if (pathname === "/") {
