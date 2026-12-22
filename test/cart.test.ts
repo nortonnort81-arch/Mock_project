@@ -31,6 +31,8 @@ test("a visitor who adds is sent to log in or sign up, then returned to the Prod
   assert.equal(login.headers.get("location"), back);
   const evil = await t.visitor().post("/login?next=//evil.com", { email: "new@x.com", password: "longenough" });
   assert.equal(evil.headers.get("location"), "/");
+  const ctl = await t.visitor().post("/login?next=/x%0d%0aSet-Cookie:a=b", { email: "new@x.com", password: "longenough" });
+  assert.equal(ctl.headers.get("location"), "/");
 });
 
 test("Customer adds, same Variant merges, Cart shows lines and total", async () => {
@@ -84,7 +86,8 @@ test("a Customer changes a line's quantity within the limits and removes a line"
   assert.ok((await text(b)).includes("Total: $63.00"));
   for (const quantity of ["0", "11", "x"]) assert.equal((await b.post("/cart/update", { variant, quantity })).status, 400, quantity);
   t.db.prepare("UPDATE variants SET stock = 4 WHERE id = ?").run(id);
-  assert.equal((await b.post("/cart/update", { variant, quantity: "5" })).status, 400);
+  assert.equal((await b.post("/cart/update", { variant, quantity: "8" })).status, 400); // raising above stock
+  assert.equal((await b.post("/cart/update", { variant, quantity: "5" })).status, 303); // lowering still allowed
   await b.post("/cart/remove", { variant });
   assert.ok((await text(b)).includes("Your Cart is empty"));
 });

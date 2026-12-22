@@ -19,16 +19,16 @@ const html = (body: string, status = 200) =>
 
 const COOKIE = "HttpOnly; SameSite=Lax; Path=/";
 // 303 back to the shop, setting (or clearing) the session cookie.
-const home = (cookie: string, location = "/") => new Response(null, { status: 303, headers: { location, "set-cookie": cookie } });
+const home = (cookie: string, location = "/") => new Response(null, { status: 303, headers: { location, ...(cookie && { "set-cookie": cookie }) } });
 // Path prefix -> the only role allowed. Add new Customer/Admin routes under these prefixes.
 const GUARDS = [["/admin", "admin"], ["/cart", "customer"], ["/checkout", "customer"], ["/orders", "customer"]] as const;
 const MAX_QTY = 10;
 const limitError = (qty: number, stock: number) =>
-  stock < 1 ? "Sold out." : qty < 1 || qty > MAX_QTY ? `Quantity must be from 1 to ${MAX_QTY}.` : qty > stock ? `Only ${stock} in stock.` : "";
+  !Number.isInteger(qty) || qty < 1 || qty > MAX_QTY ? `Quantity must be a whole number from 1 to ${MAX_QTY}.` : stock < 1 ? "Sold out." : qty > stock ? `Only ${stock} in stock.` : "";
 const DUMMY_HASH = hashPassword("not-a-real-password");
 
 // Only same-site paths, so ?next= cannot send people to another site.
-const safeNext = (v: string | null) => (v && /^\/(?![/\\])/.test(v) ? v : "/");
+const safeNext = (v: string | null) => (v && /^\/(?![/\\])[^\x00-\x1f]*$/.test(v) ? v : "/");
 const authForm = (kind: "signup" | "login", error = "", email = "", next = "/") =>
   `<h1>${kind === "signup" ? "Sign up" : "Log in"}</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/${kind}?next=${encodeURIComponent(next)}"><label>Email <input type="email" name="email" value="${esc(email)}" required autocomplete="email"></label><label>Password <input type="password" name="password" required${kind === "signup" ? ' minlength="8"' : ""} autocomplete="${kind === "signup" ? "new-password" : "current-password"}"></label><button>${kind === "signup" ? "Sign up" : "Log in"}</button></form><p><a href="/${kind === "signup" ? "login" : "signup"}?next=${encodeURIComponent(next)}">${kind === "signup" ? "Log in" : "Sign up"} instead</a></p>`;
 
@@ -116,9 +116,9 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
           const v = db.prepare("SELECT id, stock FROM variants WHERE product_id = ? AND size = ?").get(p.id, form.get("size") ?? "") as { id: number; stock: number } | undefined;
           if (!v) return productPage(p, "Choose a size.", 400);
           const have = (db.prepare("SELECT quantity FROM cart_lines WHERE user_id = ? AND variant_id = ?").get(user.id, v.id) as { quantity: number } | undefined)?.quantity ?? 0;
-          if (!Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) return productPage(p, `Quantity must be a whole number from 1 to ${MAX_QTY}.`, 400);
-          const err = limitError(have + qty, v.stock);
-          if (err) return productPage(p, have ? `${err} (you already have ${have} in your Cart)` : err, 400);
+          const merged = limitError(have + qty, v.stock);
+          const err = limitError(qty, v.stock) || (have && merged && `${merged} You already have ${have} in your Cart.`);
+          if (err) return productPage(p, err, 400);
           db.prepare("INSERT INTO cart_lines (user_id, variant_id, quantity) VALUES (?, ?, ?) ON CONFLICT (user_id, variant_id) DO UPDATE SET quantity = excluded.quantity").run(user.id, v.id, have + qty);
           return home("", "/cart");
         }
@@ -128,9 +128,10 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
           db.prepare("DELETE FROM cart_lines WHERE user_id = ? AND variant_id = ?").run(user!.id, variantId);
           return home("", "/cart");
         }
-        const line = db.prepare("SELECT v.stock FROM cart_lines c JOIN variants v ON v.id = c.variant_id WHERE c.user_id = ? AND c.variant_id = ?").get(user!.id, variantId) as { stock: number } | undefined;
+        const line = db.prepare("SELECT v.stock, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id WHERE c.user_id = ? AND c.variant_id = ?").get(user!.id, variantId) as { stock: number; quantity: number } | undefined;
         if (!line) return cartPage("That item is not in your Cart.", 404);
-        const err = !Number.isInteger(qty) ? `Quantity must be a whole number from 1 to ${MAX_QTY}.` : limitError(qty, line.stock);
+        // Lowering is always allowed, even if stock has since dropped; only raising is checked against stock.
+        const err = Number.isInteger(qty) && qty >= 1 && qty < line.quantity ? "" : limitError(qty, line.stock);
         if (err) return cartPage(err, 400);
         db.prepare("UPDATE cart_lines SET quantity = ? WHERE user_id = ? AND variant_id = ?").run(qty, user!.id, variantId);
         return home("", "/cart");
