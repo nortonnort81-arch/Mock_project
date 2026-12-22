@@ -11,13 +11,15 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 const SWATCH = ["#f5f5f0", "#222", "#2f6b3f", "#e8782a", "#2f6fa8", "#e58fa5"];
 
-const html = (body: string, status = 200, headers: HeadersInit = {}) =>
+const html = (body: string, status = 200) =>
   new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Mug Shop</title><style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:0 auto;padding:1rem}img{max-width:100%;height:auto}label{display:block;padding:.75rem;border:1px solid #ccc;border-radius:.5rem;margin:.5rem 0}.soldout{color:#888;background:#f3f3f3}</style>${body}</html>`, {
     status,
-    headers: { "content-type": "text/html; charset=utf-8", ...headers },
+    headers: { "content-type": "text/html; charset=utf-8" },
   });
 
 const COOKIE = "HttpOnly; SameSite=Lax; Path=/";
+// 303 back to the shop, setting (or clearing) the session cookie.
+const home = (cookie: string) => new Response(null, { status: 303, headers: { location: "/", "set-cookie": cookie } });
 const DUMMY_HASH = hashPassword("not-a-real-password");
 
 const authForm = (kind: "signup" | "login", error = "", email = "") =>
@@ -44,8 +46,8 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       const { pathname } = new URL(req.url);
       const userId = readSession(secret, req.headers.get("cookie"));
       const user = userId && (db.prepare("SELECT id, email FROM users WHERE id = ?").get(userId) as { id: number; email: string } | undefined);
-      const page = (body: string, status?: number, headers?: HeadersInit) =>
-        html(`<nav>${user ? `${esc(user.email)} <form method="post" action="/logout" style="display:inline"><button>Log out</button></form>` : '<a href="/login">Log in</a> <a href="/signup">Sign up</a>'}</nav>${body}`, status, headers);
+      const page = (body: string, status?: number) =>
+        html(`<nav>${user ? `${esc(user.email)} <form method="post" action="/logout" style="display:inline"><button>Log out</button></form>` : '<a href="/login">Log in</a> <a href="/signup">Sign up</a>'}</nav>${body}`, status);
       if (req.method === "POST" && pathname === "/signup") {
         const form = new URLSearchParams(await req.text());
         const email = (form.get("email") ?? "").trim().toLowerCase();
@@ -56,7 +58,7 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         const { lastInsertRowid } = db
           .prepare("INSERT INTO users (email, password_hash, role) VALUES (?, ?, 'customer')")
           .run(email, hashPassword(password));
-        return new Response(null, { status: 303, headers: { location: "/", "set-cookie": `session=${sign(secret, Number(lastInsertRowid))}; ${COOKIE}` } });
+        return home(`session=${sign(secret, Number(lastInsertRowid))}; ${COOKIE}`);
       }
       if (req.method === "POST" && pathname === "/login") {
         const form = new URLSearchParams(await req.text());
@@ -64,10 +66,10 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         // Unknown emails still pay for a hash, so response time does not reveal which emails exist.
         const ok = verifyPassword(form.get("password") ?? "", row?.password_hash ?? DUMMY_HASH);
         if (!row || !ok) return page(authForm("login", "Incorrect email or password."), 401);
-        return new Response(null, { status: 303, headers: { location: "/", "set-cookie": `session=${sign(secret, row.id)}; ${COOKIE}` } });
+        return home(`session=${sign(secret, row.id)}; ${COOKIE}`);
       }
       if (req.method === "POST" && pathname === "/logout") {
-        return new Response(null, { status: 303, headers: { location: "/", "set-cookie": `session=; ${COOKIE}; Max-Age=0` } });
+        return home(`session=; ${COOKIE}; Max-Age=0`);
       }
       if (req.method === "GET" && (pathname === "/signup" || pathname === "/login")) return page(authForm(pathname.slice(1) as "signup" | "login"));
       if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });

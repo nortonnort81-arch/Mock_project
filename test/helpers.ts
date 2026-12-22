@@ -37,7 +37,8 @@ export function setup(opts: { seeded?: boolean } = {}) {
 
   return {
     db,
-    // Each call is a new browser with its own cookies. Customer/admin log in here, so tests stay unchanged.
+    // Each call is a new browser with its own cookies, not yet logged in. Log in explicitly (POST /login);
+    // once role guards exist (#5), customer()/admin() are the one place that should do it for you.
     visitor: newClient,
     customer: newClient,
     admin: newClient,
