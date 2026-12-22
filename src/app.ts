@@ -23,6 +23,7 @@ const home = (cookie: string, location = "/") => new Response(null, { status: 30
 // Path prefix -> the only role allowed. Add new Customer/Admin routes under these prefixes.
 const GUARDS = [["/admin", "admin"], ["/cart", "customer"], ["/checkout", "customer"], ["/orders", "customer"]] as const;
 const MAX_QTY = 10;
+const SIZES = ["Small", "Medium", "Large"];
 const limitError = (qty: number, stock: number) =>
   !Number.isInteger(qty) || qty < 1 || qty > MAX_QTY ? `Quantity must be a whole number from 1 to ${MAX_QTY}.` : stock < 1 ? "Sold out." : qty > stock ? `Only ${stock} in stock.` : "";
 const DUMMY_HASH = hashPassword("not-a-real-password");
@@ -72,10 +73,10 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       };
       const cartPage = (error = "", status = 200) => {
         const lines = db
-          .prepare("SELECT v.id, p.name, v.size, v.price, v.stock, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ? ORDER BY c.rowid")
-          .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; quantity: number }[];
+          .prepare("SELECT v.id, p.name, v.size, v.price, v.stock, p.archived gone, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ? ORDER BY c.rowid")
+          .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; gone: number; quantity: number }[];
         const rows = lines
-          .map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.price)} <form method="post" action="/cart/update" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><input type="number" name="quantity" value="${l.quantity}" min="1" max="${MAX_QTY}" required aria-label="Quantity"><button>Update</button></form> <form method="post" action="/cart/remove" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><button>Remove</button></form></li>`)
+          .map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${l.gone ? "<strong>no longer available</strong>" : `${money(l.price)} <form method="post" action="/cart/update" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><input type="number" name="quantity" value="${l.quantity}" min="1" max="${MAX_QTY}" required aria-label="Quantity"><button>Update</button></form>`} <form method="post" action="/cart/remove" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><button>Remove</button></form></li>`)
           .join("");
         const total = lines.reduce((sum, l) => sum + l.price * l.quantity, 0);
         return page(`<h1>Your Cart</h1>${error && `<p role="alert">${esc(error)}</p>`}${lines.length ? `<ul>${rows}</ul><p>Total: ${money(total)}</p>` : '<p>Your Cart is empty.</p>'}${lines.length ? '<p><a href="/checkout">Check out</a></p>' : ""}<p><a href="/">Keep shopping</a></p>`, status);
@@ -112,10 +113,11 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         db.exec("BEGIN IMMEDIATE");
         try {
           const lines = db
-            .prepare("SELECT v.id, p.name, v.size, v.price, IIF(p.archived, 0, v.stock) stock, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ?")
-            .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; quantity: number }[]; // Archived counts as no stock
+            .prepare("SELECT v.id, p.name, v.size, v.price, v.stock, p.archived gone, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ?")
+            .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; gone: number; quantity: number }[];
+          const gone = lines.find((l) => l.gone);
           const bad = lines.find((l) => l.quantity > l.stock);
-          const err = !lines.length ? "Your Cart is empty." : bad ? `Only ${bad.stock} of ${bad.name} ${bad.size} in stock.` : "";
+          const err = !lines.length ? "Your Cart is empty." : gone ? `${gone.name} ${gone.size} is no longer available. Remove it from your Cart to check out.` : bad ? `Only ${bad.stock} of ${bad.name} ${bad.size} in stock.` : "";
           if (err) {
             db.exec("ROLLBACK");
             return checkoutPage(err, 400);
@@ -165,12 +167,98 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         db.prepare("UPDATE cart_lines SET quantity = ? WHERE user_id = ? AND variant_id = ?").run(qty, user!.id, variantId);
         return home("", "/cart");
       }
+      // Admin Product form: one page for create and edit; the guard above guarantees an Admin.
+      const adminProduct = pathname.match(/^\/admin\/products\/(new|\d+)$/);
+      const productForm = (id: number | null, v: Record<string, string>, error = "", status = 200) =>
+        page(`<h1>${id ? "Edit" : "New"} Product</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/admin/products${id ? `/${id}` : ""}"><label>Name <input name="name" value="${esc(v.name ?? "")}" required></label><label>Description <textarea name="description" required>${esc(v.description ?? "")}</textarea></label><label>Image URL <input name="image" value="${esc(v.image ?? "")}" required></label>${SIZES.map((s) => `<label>${s} price (USD) <input name="price_${s}" value="${esc(v[`price_${s}`] ?? "")}" inputmode="decimal" required></label><label>${s} stock <input name="stock_${s}" value="${esc(v[`stock_${s}`] ?? "")}" inputmode="numeric" required></label>`).join("")}<button>Save</button></form><p><a href="/admin">Back to Products</a></p>`, status);
+      const toggle = pathname.match(/^\/admin\/products\/(\d+)\/(archive|restore)$/);
+      if (req.method === "POST" && toggle) {
+        const { changes } = db.prepare("UPDATE products SET archived = ? WHERE id = ?").run(toggle[2] === "archive" ? 1 : 0, Number(toggle[1]));
+        return changes ? home("", "/admin") : new Response("Not found", { status: 404 });
+      }
+      const ship = pathname.match(/^\/admin\/orders\/(\d+)\/ship$/);
+      if (req.method === "POST" && ship) {
+        const id = Number(ship[1]);
+        if (db.prepare("UPDATE orders SET status = 'Shipped' WHERE id = ? AND status = 'Paid'").run(id).changes) return home("", `/admin/orders/${id}`);
+        return db.prepare("SELECT 1 FROM orders WHERE id = ?").get(id) ? new Response("Only a Paid Order can be shipped", { status: 409 }) : new Response("Not found", { status: 404 });
+      }
+      const cancel = pathname.match(/^\/admin\/orders\/(\d+)\/cancel$/);
+      if (req.method === "POST" && cancel) {
+        const id = Number(cancel[1]);
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          // Status guard inside the transaction: only a Paid Order is cancelled, so restock happens at most once.
+          if (db.prepare("UPDATE orders SET status = 'Cancelled' WHERE id = ? AND status = 'Paid'").run(id).changes) {
+            db.prepare("UPDATE variants SET stock = stock + (SELECT SUM(quantity) FROM order_lines WHERE order_id = ? AND variant_id = variants.id) WHERE id IN (SELECT variant_id FROM order_lines WHERE order_id = ?)").run(id, id);
+            db.exec("COMMIT");
+            return home("", `/admin/orders/${id}`);
+          }
+          db.exec("ROLLBACK");
+        } catch (e) {
+          db.exec("ROLLBACK");
+          throw e;
+        }
+        return db.prepare("SELECT 1 FROM orders WHERE id = ?").get(id) ? new Response("Only a Paid Order can be cancelled", { status: 409 }) : new Response("Not found", { status: 404 });
+      }
+      if (req.method === "POST" && pathname.startsWith("/admin/products")) {
+        if (!adminProduct && pathname !== "/admin/products") return new Response("Not found", { status: 404 });
+        const id = !adminProduct || adminProduct[1] === "new" ? null : Number(adminProduct[1]);
+        const f = Object.fromEntries(new URLSearchParams(await req.text())) as Record<string, string>;
+        const name = (f.name ?? "").trim(), description = (f.description ?? "").trim(), image = (f.image ?? "").trim();
+        const fail = (m: string) => productForm(id, f, m, 400);
+        if (id && !db.prepare("SELECT 1 FROM products WHERE id = ?").get(id)) return new Response("Not found", { status: 404 });
+        if (!name || !description || !image) return fail("Name, description and image are required.");
+        const vs = [];
+        for (const size of SIZES) {
+          const price = (f[`price_${size}`] ?? "").trim(), stock = (f[`stock_${size}`] ?? "").trim();
+          if (!/^\d+(\.\d{1,2})?$/.test(price) || Math.round(Number(price) * 100) < 1) return fail(`${size} price must be a positive amount like 9.50.`);
+          if (!/^\d+$/.test(stock)) return fail(`${size} stock must be a whole number, 0 or more.`);
+          vs.push({ size, price: Math.round(Number(price) * 100), stock: Number(stock) });
+        }
+        db.exec("BEGIN");
+        try {
+          const pid = id ?? Number(db.prepare("INSERT INTO products (name, description, image) VALUES (?, ?, ?)").run(name, description, image).lastInsertRowid);
+          if (id) db.prepare("UPDATE products SET name = ?, description = ?, image = ? WHERE id = ?").run(name, description, image, id);
+          for (const v of vs) {
+            if (id) db.prepare("UPDATE variants SET price = ?, stock = ? WHERE product_id = ? AND size = ?").run(v.price, v.stock, pid, v.size);
+            else db.prepare("INSERT INTO variants (product_id, size, price, stock) VALUES (?, ?, ?, ?)").run(pid, v.size, v.price, v.stock);
+          }
+          db.exec("COMMIT");
+        } catch (e) {
+          db.exec("ROLLBACK");
+          if (String(e).includes("UNIQUE")) return fail("A Product with that name already exists.");
+          throw e;
+        }
+        return home("", "/admin");
+      }
       if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
+      if (adminProduct) {
+        if (adminProduct[1] === "new") return productForm(null, {});
+        const p = db.prepare("SELECT id, name, description, image FROM products WHERE id = ?").get(Number(adminProduct[1])) as ProductRow | undefined;
+        if (!p) return new Response("Not found", { status: 404 });
+        const vals: Record<string, string> = { name: p.name, description: p.description, image: p.image };
+        for (const v of variantsOf(p.id)) (vals[`price_${v.size}`] = (v.price / 100).toFixed(2)), (vals[`stock_${v.size}`] = String(v.stock));
+        return productForm(p.id, vals);
+      }
+      if (pathname === "/admin/orders") {
+        const os = db
+          .prepare("SELECT o.id, o.created_at, o.status, u.email, (SELECT SUM(unit_price * quantity) FROM order_lines WHERE order_id = o.id) total FROM orders o JOIN users u ON u.id = o.user_id ORDER BY o.id DESC")
+          .all() as { id: number; created_at: string; status: string; email: string; total: number }[];
+        return page(`<h1>Orders</h1>${os.length ? `<ul>${os.map((o) => `<li><a href="/admin/orders/${o.id}">Order #${o.id}</a> ${esc(o.email)} ${esc(o.created_at.slice(0, 10))} ${money(o.total)} ${esc(o.status)}</li>`).join("")}</ul>` : "<p>No Orders yet.</p>"}<p><a href="/admin">Back to Products</a></p>`);
+      }
+      const adminOrder = pathname.match(/^\/admin\/orders\/(\d+)$/);
+      if (adminOrder) {
+        const o = db.prepare("SELECT o.id, o.address, o.status, o.created_at, u.email FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = ?").get(Number(adminOrder[1])) as { id: number; address: string; status: string; created_at: string; email: string } | undefined;
+        if (!o) return new Response("Not found", { status: 404 });
+        const lines = db.prepare("SELECT name, size, unit_price, quantity FROM order_lines WHERE order_id = ?").all(o.id) as { name: string; size: string; unit_price: number; quantity: number }[];
+        const total = lines.reduce((s, l) => s + l.unit_price * l.quantity, 0);
+        return page(`<h1>Order #${o.id}</h1><p>${esc(o.email)} ${esc(o.created_at.slice(0, 10))} Status: ${esc(o.status)}</p><ul>${lines.map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.unit_price)} &times; ${l.quantity}</li>`).join("")}</ul><p>Total: ${money(total)}</p><p>Ships to: ${esc(o.address)}</p>${o.status === "Paid" ? `<form method="post" action="/admin/orders/${o.id}/ship"><button>Mark as Shipped</button></form><form method="post" action="/admin/orders/${o.id}/cancel"><button>Cancel Order</button></form>` : ""}<p><a href="/admin/orders">Back to Orders</a></p>`);
+      }
       if (pathname === "/admin") {
         const rows = (db.prepare("SELECT id, name, archived FROM products ORDER BY id").all() as { id: number; name: string; archived: number }[])
-          .map((p) => `<li>${esc(p.name)}${p.archived ? " <strong>Archived</strong>" : ""}</li>`)
+          .map((p) => `<li>${esc(p.name)}${p.archived ? " <strong>Archived</strong>" : ""} <a href="/admin/products/${p.id}">Edit</a> <form method="post" action="/admin/products/${p.id}/${p.archived ? "restore" : "archive"}" style="display:inline"><button>${p.archived ? "Restore" : "Archive"}</button></form></li>`)
           .join("");
-        return page(`<h1>Products</h1><ul>${rows}</ul>`);
+        return page(`<h1>Products</h1><ul>${rows}</ul><p><a href="/admin/products/new">New Product</a> <a href="/admin/orders">Orders</a></p>`);
       }
       if (pathname === "/api/products") return Response.json(listProducts());
       if (pathname === "/") {
