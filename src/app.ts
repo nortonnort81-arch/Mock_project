@@ -182,6 +182,24 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         if (db.prepare("UPDATE orders SET status = 'Shipped' WHERE id = ? AND status = 'Paid'").run(id).changes) return home("", `/admin/orders/${id}`);
         return db.prepare("SELECT 1 FROM orders WHERE id = ?").get(id) ? new Response("Only a Paid Order can be shipped", { status: 409 }) : new Response("Not found", { status: 404 });
       }
+      const cancel = pathname.match(/^\/admin\/orders\/(\d+)\/cancel$/);
+      if (req.method === "POST" && cancel) {
+        const id = Number(cancel[1]);
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          // Status guard inside the transaction: only a Paid Order is cancelled, so restock happens at most once.
+          if (db.prepare("UPDATE orders SET status = 'Cancelled' WHERE id = ? AND status = 'Paid'").run(id).changes) {
+            db.prepare("UPDATE variants SET stock = stock + (SELECT SUM(quantity) FROM order_lines WHERE order_id = ? AND variant_id = variants.id) WHERE id IN (SELECT variant_id FROM order_lines WHERE order_id = ?)").run(id, id);
+            db.exec("COMMIT");
+            return home("", `/admin/orders/${id}`);
+          }
+          db.exec("ROLLBACK");
+        } catch (e) {
+          db.exec("ROLLBACK");
+          throw e;
+        }
+        return db.prepare("SELECT 1 FROM orders WHERE id = ?").get(id) ? new Response("Only a Paid Order can be cancelled", { status: 409 }) : new Response("Not found", { status: 404 });
+      }
       if (req.method === "POST" && pathname.startsWith("/admin/products")) {
         if (!adminProduct && pathname !== "/admin/products") return new Response("Not found", { status: 404 });
         const id = !adminProduct || adminProduct[1] === "new" ? null : Number(adminProduct[1]);
@@ -234,7 +252,7 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         if (!o) return new Response("Not found", { status: 404 });
         const lines = db.prepare("SELECT name, size, unit_price, quantity FROM order_lines WHERE order_id = ?").all(o.id) as { name: string; size: string; unit_price: number; quantity: number }[];
         const total = lines.reduce((s, l) => s + l.unit_price * l.quantity, 0);
-        return page(`<h1>Order #${o.id}</h1><p>${esc(o.email)} ${esc(o.created_at.slice(0, 10))} Status: ${esc(o.status)}</p><ul>${lines.map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.unit_price)} &times; ${l.quantity}</li>`).join("")}</ul><p>Total: ${money(total)}</p><p>Ships to: ${esc(o.address)}</p>${o.status === "Paid" ? `<form method="post" action="/admin/orders/${o.id}/ship"><button>Mark as Shipped</button></form>` : ""}<p><a href="/admin/orders">Back to Orders</a></p>`);
+        return page(`<h1>Order #${o.id}</h1><p>${esc(o.email)} ${esc(o.created_at.slice(0, 10))} Status: ${esc(o.status)}</p><ul>${lines.map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.unit_price)} &times; ${l.quantity}</li>`).join("")}</ul><p>Total: ${money(total)}</p><p>Ships to: ${esc(o.address)}</p>${o.status === "Paid" ? `<form method="post" action="/admin/orders/${o.id}/ship"><button>Mark as Shipped</button></form><form method="post" action="/admin/orders/${o.id}/cancel"><button>Cancel Order</button></form>` : ""}<p><a href="/admin/orders">Back to Orders</a></p>`);
       }
       if (pathname === "/admin") {
         const rows = (db.prepare("SELECT id, name, archived FROM products ORDER BY id").all() as { id: number; name: string; archived: number }[])
