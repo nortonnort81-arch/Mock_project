@@ -78,3 +78,46 @@ test("visitors and Admins are refused; one Customer cannot see another's Order",
   const id = rows("SELECT id FROM orders")[0].id;
   assert.equal((await (await customer("o@x.com")).get(`/orders/${id}`)).status, 404);
 });
+
+test("refusals show a clear message and change nothing", async () => {
+  t = setup({ seeded: true });
+  const b = await customer();
+  assert.ok((await (await b.post("/checkout", { address: ADDR })).text()).includes("Your Cart is empty."));
+  await add(b, "Small", "3");
+  assert.ok((await (await b.post("/checkout", {})).text()).includes("Enter a shipping address."));
+  t.db.prepare("UPDATE variants SET stock = 2 WHERE size = 'Small'").run();
+  const res = await b.post("/checkout", { address: ADDR });
+  assert.equal(res.status, 400);
+  assert.ok((await res.text()).includes("Only 2 of Classic White Small in stock."));
+  assert.equal(rows("SELECT 1 FROM orders").length, 0);
+  assert.equal(rows("SELECT 1 FROM order_lines").length, 0);
+  assert.equal(stock("Small"), 2);
+  assert.equal(rows("SELECT quantity FROM cart_lines")[0].quantity, 3);
+});
+
+test("a failing line rolls back the whole checkout", async () => {
+  t = setup({ seeded: true });
+  const b = await customer();
+  await add(b, "Small", "1");
+  await add(b, "Large", "2");
+  const [small, large] = [stock("Small"), stock("Large")];
+  t.db.prepare("UPDATE variants SET stock = 1 WHERE size = 'Large'").run();
+  assert.equal((await b.post("/checkout", { address: ADDR })).status, 400);
+  assert.equal(stock("Small"), small);
+  assert.equal(stock("Large"), 1);
+  assert.notEqual(large, 1);
+  assert.equal(rows("SELECT 1 FROM orders").length, 0);
+  assert.equal(rows("SELECT 1 FROM cart_lines").length, 2);
+});
+
+test("two Customers racing for the last unit: exactly one Order, stock never below zero", async () => {
+  t = setup({ seeded: true });
+  const [a, b] = [await customer("a@x.com"), await customer("b@x.com")];
+  await add(a, "Small", "1");
+  await add(b, "Small", "1");
+  t.db.prepare("UPDATE variants SET stock = 1 WHERE size = 'Small'").run();
+  const res = await Promise.all([a.post("/checkout", { address: ADDR }), b.post("/checkout", { address: ADDR })]);
+  assert.deepEqual(res.map((r) => r.status).sort(), [303, 400]);
+  assert.equal(rows("SELECT 1 FROM orders").length, 1);
+  assert.equal(stock("Small"), 0);
+});
