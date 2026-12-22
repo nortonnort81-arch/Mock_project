@@ -18,11 +18,13 @@ const html = (body: string, status = 200, headers: HeadersInit = {}) =>
   });
 
 const COOKIE = "HttpOnly; SameSite=Lax; Path=/";
+const DUMMY_HASH = hashPassword("not-a-real-password");
 
 const authForm = (kind: "signup" | "login", error = "", email = "") =>
   `<h1>${kind === "signup" ? "Sign up" : "Log in"}</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/${kind}"><label>Email <input type="email" name="email" value="${esc(email)}" required autocomplete="email"></label><label>Password <input type="password" name="password" required${kind === "signup" ? ' minlength="8"' : ""} autocomplete="${kind === "signup" ? "new-password" : "current-password"}"></label><button>${kind === "signup" ? "Sign up" : "Log in"}</button></form>`;
 
 export function createApp(db: Db, opts: { secret?: string } = {}) {
+  // shortcut: sessions are stateless (no expiry, logout only clears the browser's cookie); add a sessions table to revoke.
   // shortcut: random secret per process means logins reset on restart; set SESSION_SECRET to keep them.
   const secret = opts.secret ?? process.env.SESSION_SECRET ?? randomBytes(32).toString("hex");
 
@@ -59,8 +61,9 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       if (req.method === "POST" && pathname === "/login") {
         const form = new URLSearchParams(await req.text());
         const row = db.prepare("SELECT id, password_hash FROM users WHERE lower(email) = ?").get((form.get("email") ?? "").trim().toLowerCase()) as { id: number; password_hash: string } | undefined;
-        // shortcut: unknown emails skip the slow hash, so response time can hint the email exists; fine for a mock shop.
-        if (!row || !verifyPassword(form.get("password") ?? "", row.password_hash)) return page(authForm("login", "Incorrect email or password."), 401);
+        // Unknown emails still pay for a hash, so response time does not reveal which emails exist.
+        const ok = verifyPassword(form.get("password") ?? "", row?.password_hash ?? DUMMY_HASH);
+        if (!row || !ok) return page(authForm("login", "Incorrect email or password."), 401);
         return new Response(null, { status: 303, headers: { location: "/", "set-cookie": `session=${sign(secret, row.id)}; ${COOKIE}` } });
       }
       if (req.method === "POST" && pathname === "/logout") {
