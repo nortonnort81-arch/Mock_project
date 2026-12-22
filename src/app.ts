@@ -35,18 +35,16 @@ export function createApp(db: Db) {
         const items = listProducts()
           .map((p) => `<li><a href="/products/${p.id}"><img src="${esc(p.image)}" alt="" width="120" height="120"><h2>${esc(p.name)}</h2></a><p>from ${money(p.fromPrice)}</p></li>`)
           .join("");
-        return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Mug Shop</title><h1>Mug Shop</h1><ul>${items}</ul></html>`, {
-          headers: { "content-type": "text/html; charset=utf-8" },
-        });
+        return html(`<h1>Mug Shop</h1><ul>${items}</ul>`);
       }
       const page = pathname.match(/^\/products\/([^/]+)$/);
       if (page) {
-        const p = db.prepare("SELECT id, name, description, image FROM products WHERE id = ? AND archived = 0").get(Number(page[1])) as ProductRow | undefined;
+        const p = db.prepare("SELECT id, name, description, image FROM products WHERE id = ? AND archived = 0").get(/^\d+$/.test(page[1]) ? Number(page[1]) : -1) as ProductRow | undefined;
         if (p) {
-          const options = variantsOf(p.id)
-            .map((v) => `<label class="${v.stock ? "" : "soldout"}"><input type="radio" name="size" value="${v.size}"${v.stock ? "" : " disabled"}> <span>${v.size}</span> <span>${money(v.price)}</span>${v.stock ? "" : " <strong>Sold out</strong>"}</label>`)
+          const variantRows = variantsOf(p.id)
+            .map((v) => `<label class="${v.stock ? "" : "soldout"}"><input type="radio" name="size" value="${esc(v.size)}"${v.stock ? "" : " disabled"}> <span>${esc(v.size)}</span> <span>${money(v.price)}</span>${v.stock ? "" : " <strong>Sold out</strong>"}</label>`)
             .join("");
-          return html(`<p><a href="/">&larr; Mug Shop</a></p><h1>${esc(p.name)}</h1><img src="${esc(p.image)}" alt="${esc(p.name)}" width="240" height="240"><p>${esc(p.description)}</p><form>${options}</form>`);
+          return html(`<p><a href="/">&larr; Mug Shop</a></p><h1>${esc(p.name)}</h1><img src="${esc(p.image)}" alt="${esc(p.name)}" width="240" height="240"><p>${esc(p.description)}</p><form>${variantRows}</form>`);
         }
         return html("<h1>Product not found</h1><p><a href=\"/\">Back to the shop</a></p>", 404);
       }

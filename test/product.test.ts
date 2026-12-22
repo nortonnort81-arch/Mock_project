@@ -46,7 +46,7 @@ test("an Archived Product's page is not shown to a visitor", async () => {
 
 test("a Product that does not exist gives a clear not-found page", async () => {
   t = setup({ seeded: true });
-  for (const path of ["/products/9999", "/products/abc"]) {
+  for (const path of ["/products/9999", "/products/abc", "/products/1e0", "/products/0x1"]) {
     const res = await t.visitor().get(path);
     assert.equal(res.status, 404);
     assert.ok((await res.text()).includes("Product not found"));
