@@ -23,6 +23,7 @@ const home = (cookie: string, location = "/") => new Response(null, { status: 30
 // Path prefix -> the only role allowed. Add new Customer/Admin routes under these prefixes.
 const GUARDS = [["/admin", "admin"], ["/cart", "customer"], ["/checkout", "customer"], ["/orders", "customer"]] as const;
 const MAX_QTY = 10;
+const SIZES = ["Small", "Medium", "Large"];
 const limitError = (qty: number, stock: number) =>
   !Number.isInteger(qty) || qty < 1 || qty > MAX_QTY ? `Quantity must be a whole number from 1 to ${MAX_QTY}.` : stock < 1 ? "Sold out." : qty > stock ? `Only ${stock} in stock.` : "";
 const DUMMY_HASH = hashPassword("not-a-real-password");
@@ -165,12 +166,55 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         db.prepare("UPDATE cart_lines SET quantity = ? WHERE user_id = ? AND variant_id = ?").run(qty, user!.id, variantId);
         return home("", "/cart");
       }
+      // Admin Product form: one page for create and edit; the guard above guarantees an Admin.
+      const adminProduct = pathname.match(/^\/admin\/products\/(new|\d+)$/);
+      const productForm = (id: number | null, v: Record<string, string>, error = "", status = 200) =>
+        page(`<h1>${id ? "Edit" : "New"} Product</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/admin/products${id ? `/${id}` : ""}"><label>Name <input name="name" value="${esc(v.name ?? "")}" required></label><label>Description <textarea name="description" required>${esc(v.description ?? "")}</textarea></label><label>Image URL <input name="image" value="${esc(v.image ?? "")}" required></label>${SIZES.map((s) => `<label>${s} price (USD) <input name="price_${s}" value="${esc(v[`price_${s}`] ?? "")}" inputmode="decimal" required></label><label>${s} stock <input name="stock_${s}" value="${esc(v[`stock_${s}`] ?? "")}" inputmode="numeric" required></label>`).join("")}<button>Save</button></form><p><a href="/admin">Back to Products</a></p>`, status);
+      if (req.method === "POST" && pathname.startsWith("/admin/products")) {
+        if (!adminProduct && pathname !== "/admin/products") return new Response("Not found", { status: 404 });
+        const id = !adminProduct || adminProduct[1] === "new" ? null : Number(adminProduct[1]);
+        const f = Object.fromEntries(new URLSearchParams(await req.text())) as Record<string, string>;
+        const name = (f.name ?? "").trim(), description = (f.description ?? "").trim(), image = (f.image ?? "").trim();
+        const fail = (m: string) => productForm(id, f, m, 400);
+        if (id && !db.prepare("SELECT 1 FROM products WHERE id = ?").get(id)) return new Response("Not found", { status: 404 });
+        if (!name || !description || !image) return fail("Name, description and image are required.");
+        const vs = [];
+        for (const size of SIZES) {
+          const price = (f[`price_${size}`] ?? "").trim(), stock = (f[`stock_${size}`] ?? "").trim();
+          if (!/^\d+(\.\d{1,2})?$/.test(price) || Math.round(Number(price) * 100) < 1) return fail(`${size} price must be a positive amount like 9.50.`);
+          if (!/^\d+$/.test(stock)) return fail(`${size} stock must be a whole number, 0 or more.`);
+          vs.push({ size, price: Math.round(Number(price) * 100), stock: Number(stock) });
+        }
+        db.exec("BEGIN");
+        try {
+          const pid = id ?? Number(db.prepare("INSERT INTO products (name, description, image) VALUES (?, ?, ?)").run(name, description, image).lastInsertRowid);
+          if (id) db.prepare("UPDATE products SET name = ?, description = ?, image = ? WHERE id = ?").run(name, description, image, id);
+          for (const v of vs) {
+            if (id) db.prepare("UPDATE variants SET price = ?, stock = ? WHERE product_id = ? AND size = ?").run(v.price, v.stock, pid, v.size);
+            else db.prepare("INSERT INTO variants (product_id, size, price, stock) VALUES (?, ?, ?, ?)").run(pid, v.size, v.price, v.stock);
+          }
+          db.exec("COMMIT");
+        } catch (e) {
+          db.exec("ROLLBACK");
+          if (String(e).includes("UNIQUE")) return fail("A Product with that name already exists.");
+          throw e;
+        }
+        return home("", "/admin");
+      }
       if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
+      if (adminProduct) {
+        if (adminProduct[1] === "new") return productForm(null, {});
+        const p = db.prepare("SELECT id, name, description, image FROM products WHERE id = ?").get(Number(adminProduct[1])) as ProductRow | undefined;
+        if (!p) return new Response("Not found", { status: 404 });
+        const vals: Record<string, string> = { name: p.name, description: p.description, image: p.image };
+        for (const v of variantsOf(p.id)) (vals[`price_${v.size}`] = (v.price / 100).toFixed(2)), (vals[`stock_${v.size}`] = String(v.stock));
+        return productForm(p.id, vals);
+      }
       if (pathname === "/admin") {
         const rows = (db.prepare("SELECT id, name, archived FROM products ORDER BY id").all() as { id: number; name: string; archived: number }[])
-          .map((p) => `<li>${esc(p.name)}${p.archived ? " <strong>Archived</strong>" : ""}</li>`)
+          .map((p) => `<li>${esc(p.name)}${p.archived ? " <strong>Archived</strong>" : ""} <a href="/admin/products/${p.id}">Edit</a></li>`)
           .join("");
-        return page(`<h1>Products</h1><ul>${rows}</ul>`);
+        return page(`<h1>Products</h1><ul>${rows}</ul><p><a href="/admin/products/new">New Product</a></p>`);
       }
       if (pathname === "/api/products") return Response.json(listProducts());
       if (pathname === "/") {
