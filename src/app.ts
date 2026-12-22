@@ -73,10 +73,10 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       };
       const cartPage = (error = "", status = 200) => {
         const lines = db
-          .prepare("SELECT v.id, p.name, v.size, v.price, v.stock, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ? ORDER BY c.rowid")
-          .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; quantity: number }[];
+          .prepare("SELECT v.id, p.name, v.size, v.price, v.stock, p.archived gone, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ? ORDER BY c.rowid")
+          .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; gone: number; quantity: number }[];
         const rows = lines
-          .map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.price)} <form method="post" action="/cart/update" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><input type="number" name="quantity" value="${l.quantity}" min="1" max="${MAX_QTY}" required aria-label="Quantity"><button>Update</button></form> <form method="post" action="/cart/remove" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><button>Remove</button></form></li>`)
+          .map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${l.gone ? "<strong>no longer available</strong>" : `${money(l.price)} <form method="post" action="/cart/update" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><input type="number" name="quantity" value="${l.quantity}" min="1" max="${MAX_QTY}" required aria-label="Quantity"><button>Update</button></form>`} <form method="post" action="/cart/remove" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><button>Remove</button></form></li>`)
           .join("");
         const total = lines.reduce((sum, l) => sum + l.price * l.quantity, 0);
         return page(`<h1>Your Cart</h1>${error && `<p role="alert">${esc(error)}</p>`}${lines.length ? `<ul>${rows}</ul><p>Total: ${money(total)}</p>` : '<p>Your Cart is empty.</p>'}${lines.length ? '<p><a href="/checkout">Check out</a></p>' : ""}<p><a href="/">Keep shopping</a></p>`, status);
@@ -113,10 +113,11 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         db.exec("BEGIN IMMEDIATE");
         try {
           const lines = db
-            .prepare("SELECT v.id, p.name, v.size, v.price, IIF(p.archived, 0, v.stock) stock, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ?")
-            .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; quantity: number }[]; // Archived counts as no stock
+            .prepare("SELECT v.id, p.name, v.size, v.price, v.stock, p.archived gone, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ?")
+            .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; gone: number; quantity: number }[];
+          const gone = lines.find((l) => l.gone);
           const bad = lines.find((l) => l.quantity > l.stock);
-          const err = !lines.length ? "Your Cart is empty." : bad ? `Only ${bad.stock} of ${bad.name} ${bad.size} in stock.` : "";
+          const err = !lines.length ? "Your Cart is empty." : gone ? `${gone.name} ${gone.size} is no longer available. Remove it from your Cart to check out.` : bad ? `Only ${bad.stock} of ${bad.name} ${bad.size} in stock.` : "";
           if (err) {
             db.exec("ROLLBACK");
             return checkoutPage(err, 400);
@@ -170,6 +171,11 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       const adminProduct = pathname.match(/^\/admin\/products\/(new|\d+)$/);
       const productForm = (id: number | null, v: Record<string, string>, error = "", status = 200) =>
         page(`<h1>${id ? "Edit" : "New"} Product</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/admin/products${id ? `/${id}` : ""}"><label>Name <input name="name" value="${esc(v.name ?? "")}" required></label><label>Description <textarea name="description" required>${esc(v.description ?? "")}</textarea></label><label>Image URL <input name="image" value="${esc(v.image ?? "")}" required></label>${SIZES.map((s) => `<label>${s} price (USD) <input name="price_${s}" value="${esc(v[`price_${s}`] ?? "")}" inputmode="decimal" required></label><label>${s} stock <input name="stock_${s}" value="${esc(v[`stock_${s}`] ?? "")}" inputmode="numeric" required></label>`).join("")}<button>Save</button></form><p><a href="/admin">Back to Products</a></p>`, status);
+      const toggle = pathname.match(/^\/admin\/products\/(\d+)\/(archive|restore)$/);
+      if (req.method === "POST" && toggle) {
+        const { changes } = db.prepare("UPDATE products SET archived = ? WHERE id = ?").run(toggle[2] === "archive" ? 1 : 0, Number(toggle[1]));
+        return changes ? home("", "/admin") : new Response("Not found", { status: 404 });
+      }
       if (req.method === "POST" && pathname.startsWith("/admin/products")) {
         if (!adminProduct && pathname !== "/admin/products") return new Response("Not found", { status: 404 });
         const id = !adminProduct || adminProduct[1] === "new" ? null : Number(adminProduct[1]);
@@ -212,7 +218,7 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       }
       if (pathname === "/admin") {
         const rows = (db.prepare("SELECT id, name, archived FROM products ORDER BY id").all() as { id: number; name: string; archived: number }[])
-          .map((p) => `<li>${esc(p.name)}${p.archived ? " <strong>Archived</strong>" : ""} <a href="/admin/products/${p.id}">Edit</a></li>`)
+          .map((p) => `<li>${esc(p.name)}${p.archived ? " <strong>Archived</strong>" : ""} <a href="/admin/products/${p.id}">Edit</a> <form method="post" action="/admin/products/${p.id}/${p.archived ? "restore" : "archive"}" style="display:inline"><button>${p.archived ? "Restore" : "Archive"}</button></form></li>`)
           .join("");
         return page(`<h1>Products</h1><ul>${rows}</ul><p><a href="/admin/products/new">New Product</a></p>`);
       }
