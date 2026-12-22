@@ -59,3 +59,34 @@ test("visitors and Customers are refused the Admin Order actions", async () => {
   }
   assert.equal(status(id), "Paid");
 });
+
+const stock = () => (t.db.prepare("SELECT v.stock FROM variants v JOIN products p ON p.id = v.product_id WHERE p.name = 'Classic White' AND v.size = 'Small'").get() as { stock: number }).stock;
+
+test("Admin cancels a Paid Order: restocks once, Customer sees Cancelled", async () => {
+  t = setup({ seeded: true });
+  const c = await customer("a@x.com", ADDR);
+  const [id] = orderIds();
+  const before = stock();
+  const a = await admin();
+  assert.equal((await a.post(`/admin/orders/${id}/cancel`)).status, 303);
+  assert.equal(status(id), "Cancelled");
+  assert.equal(stock(), before + 2);
+  assert.ok((await (await c.get("/orders")).text()).includes("Cancelled"));
+  assert.equal((await a.post(`/admin/orders/${id}/cancel`)).status, 409);
+  assert.equal(stock(), before + 2);
+  assert.equal((await a.post("/admin/orders/9999/cancel")).status, 404);
+});
+
+test("a Shipped Order cannot be cancelled; visitors and Customers are refused", async () => {
+  t = setup({ seeded: true });
+  const c = await customer("a@x.com", ADDR);
+  const [id] = orderIds();
+  const a = await admin();
+  for (const [who, code] of [[t.visitor(), 401], [c, 403]] as const) assert.equal((await who.post(`/admin/orders/${id}/cancel`)).status, code);
+  assert.equal(status(id), "Paid");
+  await a.post(`/admin/orders/${id}/ship`);
+  const before = stock();
+  assert.equal((await a.post(`/admin/orders/${id}/cancel`)).status, 409);
+  assert.equal(status(id), "Shipped");
+  assert.equal(stock(), before);
+});
