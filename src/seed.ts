@@ -21,7 +21,8 @@ export function seed(db: Db, cfg: { adminEmail: string; adminPassword: string })
   if (!cfg.adminEmail || !cfg.adminPassword) throw new Error("ADMIN_EMAIL and ADMIN_PASSWORD are required");
   db.exec("BEGIN");
   try {
-    db.prepare("INSERT OR IGNORE INTO users (email, password_hash, role) VALUES (?, ?, 'admin')")
+    // Only one Admin ever, even if ADMIN_EMAIL changes between runs.
+    db.prepare("INSERT INTO users (email, password_hash, role) SELECT ?, ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')")
       .run(cfg.adminEmail, hashPassword(cfg.adminPassword));
     for (const [name, description, base] of PRODUCTS) {
       const slug = name.toLowerCase().replace(/ /g, "-");

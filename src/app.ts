@@ -11,7 +11,7 @@ export function createApp(db: Db) {
   const listProducts = () =>
     (db.prepare("SELECT id, name, image FROM products WHERE archived = 0 ORDER BY id").all() as Row[]).map((p) => {
       const variants = db
-        .prepare("SELECT size, price, stock FROM variants WHERE product_id = ? ORDER BY price")
+        .prepare("SELECT size, price, stock FROM variants WHERE product_id = ? ORDER BY CASE size WHEN 'Small' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END")
         .all(p.id) as VariantRow[];
       return { name: p.name, image: p.image, fromPrice: Math.min(...variants.map((v) => v.price)), variants };
     });

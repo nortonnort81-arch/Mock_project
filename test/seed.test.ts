@@ -17,6 +17,12 @@ test("seed creates one Admin, no Customers, and is idempotent", () => {
   assert.equal(count("SELECT COUNT(*) n FROM variants"), 18);
 });
 
+test("re-seeding with a different admin email still leaves one Admin", () => {
+  t = setup({ seeded: true });
+  seed(t.db, { adminEmail: "other@test.local", adminPassword: "x" });
+  assert.equal(count("SELECT COUNT(*) n FROM users WHERE role = 'admin'"), 1);
+});
+
 test("the Admin password is stored hashed", () => {
   t = setup({ seeded: true });
   const row = t.db.prepare("SELECT password_hash h FROM users").get() as { h: string };

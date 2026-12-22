@@ -28,9 +28,11 @@ test("every seeded Product has Small, Medium and Large Variants with price and s
 
 test("an Archived Product does not appear in the shop list", async () => {
   t = setup({ seeded: true });
-  t.db.exec("UPDATE products SET archived = 1 WHERE id = (SELECT MIN(id) FROM products)");
+  t.db.exec("UPDATE products SET archived = 1 WHERE name = 'Classic White'");
   const products: Listed[] = await (await t.visitor().get("/api/products")).json();
   assert.equal(products.length, 5);
+  assert.ok(!products.some((p) => p.name === "Classic White"));
+  assert.ok(!(await (await t.visitor().get("/")).text()).includes("Classic White"));
 });
 
 test("the shop page renders each Product's name and from-price", async () => {
@@ -39,6 +41,7 @@ test("the shop page renders each Product's name and from-price", async () => {
   const products: Listed[] = await (await t.visitor().get("/api/products")).json();
   for (const p of products) {
     assert.ok(html.includes(p.name));
+    assert.ok(html.includes(`<img src="${p.image}"`));
     assert.ok(html.includes(`from $${(p.fromPrice / 100).toFixed(2)}`));
   }
 });
