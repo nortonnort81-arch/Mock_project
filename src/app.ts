@@ -49,9 +49,9 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       const userId = readSession(secret, req.headers.get("cookie"));
       const user = userId && (db.prepare("SELECT id, email, role FROM users WHERE id = ?").get(userId) as { id: number; email: string; role: string } | undefined);
       // Role guard for every method, before any route runs: 401 for visitors, 403 for the wrong role.
-      const need = GUARDS.find(([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`))?.[1];
-      if (need && !user) return new Response("Log in required", { status: 401 });
-      if (need && user && user.role !== need) return new Response("Forbidden", { status: 403 });
+      const requiredRole = GUARDS.find(([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`))?.[1];
+      if (requiredRole && !user) return new Response("Log in required", { status: 401 });
+      if (requiredRole && user && user.role !== requiredRole) return new Response("Forbidden", { status: 403 });
       const page = (body: string, status?: number) =>
         html(`<nav>${user ? `${esc(user.email)} <form method="post" action="/logout" style="display:inline"><button>Log out</button></form>` : '<a href="/login">Log in</a> <a href="/signup">Sign up</a>'}</nav>${body}`, status);
       if (req.method === "POST" && pathname === "/signup") {
@@ -68,12 +68,11 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       }
       if (req.method === "POST" && pathname === "/login") {
         const form = new URLSearchParams(await req.text());
-        const row = db.prepare("SELECT id, password_hash FROM users WHERE lower(email) = ?").get((form.get("email") ?? "").trim().toLowerCase()) as { id: number; password_hash: string } | undefined;
+        const row = db.prepare("SELECT id, password_hash, role FROM users WHERE lower(email) = ?").get((form.get("email") ?? "").trim().toLowerCase()) as { id: number; password_hash: string; role: string } | undefined;
         // Unknown emails still pay for a hash, so response time does not reveal which emails exist.
         const ok = verifyPassword(form.get("password") ?? "", row?.password_hash ?? DUMMY_HASH);
         if (!row || !ok) return page(authForm("login", "Incorrect email or password."), 401);
-        const { role } = db.prepare("SELECT role FROM users WHERE id = ?").get(row.id) as { role: string };
-        return home(`session=${sign(secret, row.id)}; ${COOKIE}`, role === "admin" ? "/admin" : "/");
+        return home(`session=${sign(secret, row.id)}; ${COOKIE}`, row.role === "admin" ? "/admin" : "/");
       }
       if (req.method === "POST" && pathname === "/logout") {
         return home(`session=; ${COOKIE}; Max-Age=0`);
