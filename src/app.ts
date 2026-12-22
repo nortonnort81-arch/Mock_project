@@ -19,13 +19,18 @@ const html = (body: string, status = 200) =>
 
 const COOKIE = "HttpOnly; SameSite=Lax; Path=/";
 // 303 back to the shop, setting (or clearing) the session cookie.
-const home = (cookie: string, location = "/") => new Response(null, { status: 303, headers: { location, "set-cookie": cookie } });
+const home = (cookie: string, location = "/") => new Response(null, { status: 303, headers: { location, ...(cookie && { "set-cookie": cookie }) } });
 // Path prefix -> the only role allowed. Add new Customer/Admin routes under these prefixes.
 const GUARDS = [["/admin", "admin"], ["/cart", "customer"], ["/checkout", "customer"], ["/orders", "customer"]] as const;
+const MAX_QTY = 10;
+const limitError = (qty: number, stock: number) =>
+  !Number.isInteger(qty) || qty < 1 || qty > MAX_QTY ? `Quantity must be a whole number from 1 to ${MAX_QTY}.` : stock < 1 ? "Sold out." : qty > stock ? `Only ${stock} in stock.` : "";
 const DUMMY_HASH = hashPassword("not-a-real-password");
 
-const authForm = (kind: "signup" | "login", error = "", email = "") =>
-  `<h1>${kind === "signup" ? "Sign up" : "Log in"}</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/${kind}"><label>Email <input type="email" name="email" value="${esc(email)}" required autocomplete="email"></label><label>Password <input type="password" name="password" required${kind === "signup" ? ' minlength="8"' : ""} autocomplete="${kind === "signup" ? "new-password" : "current-password"}"></label><button>${kind === "signup" ? "Sign up" : "Log in"}</button></form>`;
+// Only same-site paths, so ?next= cannot send people to another site.
+const safeNext = (v: string | null) => (v && /^\/(?![/\\])[^\x00-\x1f]*$/.test(v) ? v : "/");
+const authForm = (kind: "signup" | "login", error = "", email = "", next = "/") =>
+  `<h1>${kind === "signup" ? "Sign up" : "Log in"}</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/${kind}?next=${encodeURIComponent(next)}"><label>Email <input type="email" name="email" value="${esc(email)}" required autocomplete="email"></label><label>Password <input type="password" name="password" required${kind === "signup" ? ' minlength="8"' : ""} autocomplete="${kind === "signup" ? "new-password" : "current-password"}"></label><button>${kind === "signup" ? "Sign up" : "Log in"}</button></form><p><a href="/${kind === "signup" ? "login" : "signup"}?next=${encodeURIComponent(next)}">${kind === "signup" ? "Log in" : "Sign up"} instead</a></p>`;
 
 export function createApp(db: Db, opts: { secret?: string } = {}) {
   // shortcut: sessions are stateless (no expiry, logout only clears the browser's cookie); add a sessions table to revoke.
@@ -45,39 +50,92 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
 
   return {
     async fetch(req: Request): Promise<Response> {
-      const { pathname } = new URL(req.url);
+      const { pathname, searchParams } = new URL(req.url);
+      const next = safeNext(searchParams.get("next"));
       const userId = readSession(secret, req.headers.get("cookie"));
-      const user = userId && (db.prepare("SELECT id, email, role FROM users WHERE id = ?").get(userId) as { id: number; email: string; role: string } | undefined);
+      const user = userId ? (db.prepare("SELECT id, email, role FROM users WHERE id = ?").get(userId) as { id: number; email: string; role: string } | undefined) : undefined;
       // Role guard for every method, before any route runs: 401 for visitors, 403 for the wrong role.
       const requiredRole = GUARDS.find(([prefix]) => pathname === prefix || pathname.startsWith(`${prefix}/`))?.[1];
       if (requiredRole && !user) return new Response("Log in required", { status: 401 });
       if (requiredRole && user && user.role !== requiredRole) return new Response("Forbidden", { status: 403 });
       const page = (body: string, status?: number) =>
         html(`<nav>${user ? `${esc(user.email)} <form method="post" action="/logout" style="display:inline"><button>Log out</button></form>` : '<a href="/login">Log in</a> <a href="/signup">Sign up</a>'}</nav>${body}`, status);
+      const addTo = pathname.match(/^\/products\/([^/]+)\/cart$/);
+      const findProduct = (raw: string) =>
+        db.prepare("SELECT id, name, description, image FROM products WHERE id = ? AND archived = 0").get(/^\d+$/.test(raw) ? Number(raw) : -1) as ProductRow | undefined;
+      const notFound = () => page('<h1>Product not found</h1><p><a href="/">Back to the shop</a></p>', 404);
+      const productPage = (p: ProductRow, error = "", status = 200) => {
+        const variantRows = variantsOf(p.id)
+          .map((v) => `<label class="${v.stock ? "" : "soldout"}"><input type="radio" name="size" value="${esc(v.size)}"${v.stock ? "" : " disabled"}> <span>${esc(v.size)}</span> <span>${money(v.price)}</span>${v.stock ? "" : " <strong>Sold out</strong>"}</label>`)
+          .join("");
+        return page(`<p><a href="/">&larr; Mug Shop</a></p><h1>${esc(p.name)}</h1><img src="${esc(p.image)}" alt="${esc(p.name)}" width="240" height="240"><p>${esc(p.description)}</p>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/products/${p.id}/cart">${variantRows}<label>Quantity <input type="number" name="quantity" value="1" min="1" max="${MAX_QTY}" required></label><button>Add to Cart</button></form>`, status);
+      };
+      const cartPage = (error = "", status = 200) => {
+        const lines = db
+          .prepare("SELECT v.id, p.name, v.size, v.price, v.stock, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ? ORDER BY c.rowid")
+          .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; quantity: number }[];
+        const rows = lines
+          .map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.price)} <form method="post" action="/cart/update" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><input type="number" name="quantity" value="${l.quantity}" min="1" max="${MAX_QTY}" required aria-label="Quantity"><button>Update</button></form> <form method="post" action="/cart/remove" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><button>Remove</button></form></li>`)
+          .join("");
+        const total = lines.reduce((sum, l) => sum + l.price * l.quantity, 0);
+        return page(`<h1>Your Cart</h1>${error && `<p role="alert">${esc(error)}</p>`}${lines.length ? `<ul>${rows}</ul><p>Total: ${money(total)}</p>` : '<p>Your Cart is empty.</p>'}<p><a href="/">Keep shopping</a></p>`, status);
+      };
       if (req.method === "POST" && pathname === "/signup") {
         const form = new URLSearchParams(await req.text());
         const email = (form.get("email") ?? "").trim().toLowerCase();
         const password = form.get("password") ?? "";
-        if (!/^[^@\s]+@[^@\s]+$/.test(email)) return page(authForm("signup", "Enter a valid email address.", email), 400);
-        if (password.length < 8) return page(authForm("signup", "Password must be at least 8 characters.", email), 400);
-        if (db.prepare("SELECT 1 FROM users WHERE lower(email) = ?").get(email)) return page(authForm("signup", "That email is already registered. Try logging in.", email), 409);
+        if (!/^[^@\s]+@[^@\s]+$/.test(email)) return page(authForm("signup", "Enter a valid email address.", email, next), 400);
+        if (password.length < 8) return page(authForm("signup", "Password must be at least 8 characters.", email, next), 400);
+        if (db.prepare("SELECT 1 FROM users WHERE lower(email) = ?").get(email)) return page(authForm("signup", "That email is already registered. Try logging in.", email, next), 409);
         const { lastInsertRowid } = db
           .prepare("INSERT INTO users (email, password_hash, role) VALUES (?, ?, 'customer')")
           .run(email, hashPassword(password));
-        return home(`session=${sign(secret, Number(lastInsertRowid))}; ${COOKIE}`);
+        return home(`session=${sign(secret, Number(lastInsertRowid))}; ${COOKIE}`, next);
       }
       if (req.method === "POST" && pathname === "/login") {
         const form = new URLSearchParams(await req.text());
         const row = db.prepare("SELECT id, password_hash, role FROM users WHERE lower(email) = ?").get((form.get("email") ?? "").trim().toLowerCase()) as { id: number; password_hash: string; role: string } | undefined;
         // Unknown emails still pay for a hash, so response time does not reveal which emails exist.
         const ok = verifyPassword(form.get("password") ?? "", row?.password_hash ?? DUMMY_HASH);
-        if (!row || !ok) return page(authForm("login", "Incorrect email or password."), 401);
-        return home(`session=${sign(secret, row.id)}; ${COOKIE}`, row.role === "admin" ? "/admin" : "/");
+        if (!row || !ok) return page(authForm("login", "Incorrect email or password.", "", next), 401);
+        return home(`session=${sign(secret, row.id)}; ${COOKIE}`, row.role === "admin" ? "/admin" : next);
       }
       if (req.method === "POST" && pathname === "/logout") {
         return home(`session=; ${COOKIE}; Max-Age=0`);
       }
-      if (req.method === "GET" && (pathname === "/signup" || pathname === "/login")) return page(authForm(pathname.slice(1) as "signup" | "login"));
+      if (req.method === "GET" && (pathname === "/signup" || pathname === "/login")) return page(authForm(pathname.slice(1) as "signup" | "login", "", "", next));
+      if (req.method === "POST" && (addTo || pathname === "/cart/update" || pathname === "/cart/remove")) {
+        const form = new URLSearchParams(await req.text());
+        const qty = Number(form.get("quantity"));
+        if (addTo) {
+          const p = findProduct(addTo[1]);
+          if (!p) return notFound();
+          // Visitors log in or sign up, then come back to this Product.
+          if (!user) return home("", `/login?next=${encodeURIComponent(`/products/${p.id}`)}`);
+          if (user.role !== "customer") return new Response("Forbidden", { status: 403 });
+          const v = db.prepare("SELECT id, stock FROM variants WHERE product_id = ? AND size = ?").get(p.id, form.get("size") ?? "") as { id: number; stock: number } | undefined;
+          if (!v) return productPage(p, "Choose a size.", 400);
+          const have = (db.prepare("SELECT quantity FROM cart_lines WHERE user_id = ? AND variant_id = ?").get(user.id, v.id) as { quantity: number } | undefined)?.quantity ?? 0;
+          const merged = limitError(have + qty, v.stock);
+          const err = limitError(qty, v.stock) || (have && merged && `${merged} You already have ${have} in your Cart.`);
+          if (err) return productPage(p, err, 400);
+          db.prepare("INSERT INTO cart_lines (user_id, variant_id, quantity) VALUES (?, ?, ?) ON CONFLICT (user_id, variant_id) DO UPDATE SET quantity = excluded.quantity").run(user.id, v.id, have + qty);
+          return home("", "/cart");
+        }
+        // Guard above guarantees a Customer here; every query is scoped to their own user id.
+        const variantId = Number(form.get("variant"));
+        if (pathname === "/cart/remove") {
+          db.prepare("DELETE FROM cart_lines WHERE user_id = ? AND variant_id = ?").run(user!.id, variantId);
+          return home("", "/cart");
+        }
+        const line = db.prepare("SELECT v.stock, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id WHERE c.user_id = ? AND c.variant_id = ?").get(user!.id, variantId) as { stock: number; quantity: number } | undefined;
+        if (!line) return cartPage("That item is not in your Cart.", 404);
+        // Lowering is always allowed, even if stock has since dropped; only raising is checked against stock.
+        const err = Number.isInteger(qty) && qty >= 1 && qty < line.quantity ? "" : limitError(qty, line.stock);
+        if (err) return cartPage(err, 400);
+        db.prepare("UPDATE cart_lines SET quantity = ? WHERE user_id = ? AND variant_id = ?").run(qty, user!.id, variantId);
+        return home("", "/cart");
+      }
       if (req.method !== "GET") return new Response("Method not allowed", { status: 405 });
       if (pathname === "/admin") {
         const rows = (db.prepare("SELECT id, name, archived FROM products ORDER BY id").all() as { id: number; name: string; archived: number }[])
@@ -95,14 +153,10 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       const product = pathname.match(/^\/products\/([^/]+)$/);
       if (product) {
         const p = db.prepare("SELECT id, name, description, image FROM products WHERE id = ? AND archived = 0").get(/^\d+$/.test(product[1]) ? Number(product[1]) : -1) as ProductRow | undefined;
-        if (p) {
-          const variantRows = variantsOf(p.id)
-            .map((v) => `<label class="${v.stock ? "" : "soldout"}"><input type="radio" name="size" value="${esc(v.size)}"${v.stock ? "" : " disabled"}> <span>${esc(v.size)}</span> <span>${money(v.price)}</span>${v.stock ? "" : " <strong>Sold out</strong>"}</label>`)
-            .join("");
-          return page(`<p><a href="/">&larr; Mug Shop</a></p><h1>${esc(p.name)}</h1><img src="${esc(p.image)}" alt="${esc(p.name)}" width="240" height="240"><p>${esc(p.description)}</p><form>${variantRows}</form>`);
-        }
-        return page("<h1>Product not found</h1><p><a href=\"/\">Back to the shop</a></p>", 404);
+        if (p) return productPage(p);
+        return notFound();
       }
+      if (pathname === "/cart") return cartPage();
       // Placeholder mug image, coloured by product position.
       const img = pathname.match(/^\/images\/([a-z-]+)\.svg$/);
       if (img) {

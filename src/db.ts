@@ -27,6 +27,12 @@ export function openDb(path: string): Db {
       stock INTEGER NOT NULL CHECK (stock >= 0),
       UNIQUE (product_id, size)
     );
+    CREATE TABLE IF NOT EXISTS cart_lines (
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      variant_id INTEGER NOT NULL REFERENCES variants(id),
+      quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 10),
+      PRIMARY KEY (user_id, variant_id)
+    );
   `);
   return db;
 }
