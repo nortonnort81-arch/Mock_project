@@ -33,6 +33,20 @@ export function openDb(path: string): Db {
       quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 10),
       PRIMARY KEY (user_id, variant_id)
     );
+    CREATE TABLE IF NOT EXISTS orders (
+      id INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      address TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Paid' CHECK (status IN ('Paid', 'Shipped', 'Cancelled'))
+    );
+    CREATE TABLE IF NOT EXISTS order_lines (
+      order_id INTEGER NOT NULL REFERENCES orders(id),
+      variant_id INTEGER NOT NULL REFERENCES variants(id),
+      name TEXT NOT NULL,
+      size TEXT NOT NULL,
+      unit_price INTEGER NOT NULL, -- cents, as at purchase
+      quantity INTEGER NOT NULL
+    );
   `);
   return db;
 }

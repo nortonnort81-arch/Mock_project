@@ -78,7 +78,7 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
           .map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.price)} <form method="post" action="/cart/update" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><input type="number" name="quantity" value="${l.quantity}" min="1" max="${MAX_QTY}" required aria-label="Quantity"><button>Update</button></form> <form method="post" action="/cart/remove" style="display:inline"><input type="hidden" name="variant" value="${l.id}"><button>Remove</button></form></li>`)
           .join("");
         const total = lines.reduce((sum, l) => sum + l.price * l.quantity, 0);
-        return page(`<h1>Your Cart</h1>${error && `<p role="alert">${esc(error)}</p>`}${lines.length ? `<ul>${rows}</ul><p>Total: ${money(total)}</p>` : '<p>Your Cart is empty.</p>'}<p><a href="/">Keep shopping</a></p>`, status);
+        return page(`<h1>Your Cart</h1>${error && `<p role="alert">${esc(error)}</p>`}${lines.length ? `<ul>${rows}</ul><p>Total: ${money(total)}</p>` : '<p>Your Cart is empty.</p>'}${lines.length ? '<p><a href="/checkout">Check out</a></p>' : ""}<p><a href="/">Keep shopping</a></p>`, status);
       };
       if (req.method === "POST" && pathname === "/signup") {
         const form = new URLSearchParams(await req.text());
@@ -104,6 +104,35 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         return home(`session=; ${COOKIE}; Max-Age=0`);
       }
       if (req.method === "GET" && (pathname === "/signup" || pathname === "/login")) return page(authForm(pathname.slice(1) as "signup" | "login", "", "", next));
+      const checkoutPage = (error = "", status = 200) => page(`<h1>Checkout</h1>${error && `<p role="alert">${esc(error)}</p>`}<form method="post" action="/checkout"><label>Shipping address <textarea name="address" required></textarea></label><p>Payment is simulated and always succeeds. Prices in USD; no tax or shipping.</p><button>Pay and place Order</button></form><p><a href="/cart">Back to Cart</a></p>`, status);
+      if (req.method === "POST" && pathname === "/checkout") {
+        const address = (new URLSearchParams(await req.text()).get("address") ?? "").trim();
+        if (!address) return checkoutPage("Enter a shipping address.", 400);
+        // One all-or-nothing transaction: re-check stock, create Order + lines, cut stock, empty Cart.
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const lines = db
+            .prepare("SELECT v.id, p.name, v.size, v.price, IIF(p.archived, 0, v.stock) stock, c.quantity FROM cart_lines c JOIN variants v ON v.id = c.variant_id JOIN products p ON p.id = v.product_id WHERE c.user_id = ?")
+            .all(user!.id) as { id: number; name: string; size: string; price: number; stock: number; quantity: number }[]; // Archived counts as no stock
+          const bad = lines.find((l) => l.quantity > l.stock);
+          const err = !lines.length ? "Your Cart is empty." : bad ? `Only ${bad.stock} of ${bad.name} ${bad.size} in stock.` : "";
+          if (err) {
+            db.exec("ROLLBACK");
+            return checkoutPage(err, 400);
+          }
+          const id = Number(db.prepare("INSERT INTO orders (user_id, address) VALUES (?, ?)").run(user!.id, address).lastInsertRowid);
+          for (const l of lines) {
+            db.prepare("INSERT INTO order_lines (order_id, variant_id, name, size, unit_price, quantity) VALUES (?, ?, ?, ?, ?, ?)").run(id, l.id, l.name, l.size, l.price, l.quantity);
+            db.prepare("UPDATE variants SET stock = stock - ? WHERE id = ?").run(l.quantity, l.id);
+          }
+          db.prepare("DELETE FROM cart_lines WHERE user_id = ?").run(user!.id);
+          db.exec("COMMIT");
+          return home("", `/orders/${id}`);
+        } catch (e) {
+          db.exec("ROLLBACK");
+          throw e;
+        }
+      }
       if (req.method === "POST" && (addTo || pathname === "/cart/update" || pathname === "/cart/remove")) {
         const form = new URLSearchParams(await req.text());
         const qty = Number(form.get("quantity"));
@@ -157,6 +186,15 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
         return notFound();
       }
       if (pathname === "/cart") return cartPage();
+      if (pathname === "/checkout") return checkoutPage();
+      const order = pathname.match(/^\/orders\/(\d+)$/);
+      if (order) {
+        const o = db.prepare("SELECT id, address, status FROM orders WHERE id = ? AND user_id = ?").get(Number(order[1]), user!.id) as { id: number; address: string; status: string } | undefined;
+        if (!o) return page("<h1>Order not found</h1>", 404);
+        const lines = db.prepare("SELECT name, size, unit_price, quantity FROM order_lines WHERE order_id = ?").all(o.id) as { name: string; size: string; unit_price: number; quantity: number }[];
+        const total = lines.reduce((s, l) => s + l.unit_price * l.quantity, 0);
+        return page(`<h1>Order #${o.id}</h1><p>Thank you! Status: ${esc(o.status)}</p><ul>${lines.map((l) => `<li>${esc(l.name)} ${esc(l.size)} ${money(l.unit_price)} &times; ${l.quantity}</li>`).join("")}</ul><p>Total: ${money(total)}</p><p>Ships to: ${esc(o.address)}</p>`);
+      }
       // Placeholder mug image, coloured by product position.
       const img = pathname.match(/^\/images\/([a-z-]+)\.svg$/);
       if (img) {
