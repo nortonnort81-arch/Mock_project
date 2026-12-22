@@ -1,0 +1,16 @@
+{
+  "name": "mug-shop",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "start": "node src/server.ts",
+    "seed": "node --env-file-if-exists=.env src/seed-cli.ts",
+    "typecheck": "tsc"
+  },
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

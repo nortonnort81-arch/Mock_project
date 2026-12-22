@@ -1,0 +1,32 @@
+import { DatabaseSync } from "node:sqlite";
+
+export type Db = DatabaseSync;
+
+export function openDb(path: string): Db {
+  const db = new DatabaseSync(path);
+  db.exec(`
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('customer', 'admin'))
+    );
+    CREATE TABLE IF NOT EXISTS products (
+      id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL,
+      image TEXT NOT NULL,
+      archived INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS variants (
+      id INTEGER PRIMARY KEY,
+      product_id INTEGER NOT NULL REFERENCES products(id),
+      size TEXT NOT NULL CHECK (size IN ('Small', 'Medium', 'Large')),
+      price INTEGER NOT NULL CHECK (price > 0), -- cents
+      stock INTEGER NOT NULL CHECK (stock >= 0),
+      UNIQUE (product_id, size)
+    );
+  `);
+  return db;
+}
