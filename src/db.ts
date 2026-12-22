@@ -37,6 +37,7 @@ export function openDb(path: string): Db {
       id INTEGER PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id),
       address TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, -- shortcut: existing dev DBs predate this column, recreate them
       status TEXT NOT NULL DEFAULT 'Paid' CHECK (status IN ('Paid', 'Shipped', 'Cancelled'))
     );
     CREATE TABLE IF NOT EXISTS order_lines (

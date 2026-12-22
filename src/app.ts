@@ -187,6 +187,12 @@ export function createApp(db: Db, opts: { secret?: string } = {}) {
       }
       if (pathname === "/cart") return cartPage();
       if (pathname === "/checkout") return checkoutPage();
+      if (pathname === "/orders") {
+        const os = db
+          .prepare("SELECT o.id, o.created_at, o.status, (SELECT SUM(unit_price * quantity) FROM order_lines WHERE order_id = o.id) total FROM orders o WHERE o.user_id = ? ORDER BY o.id DESC")
+          .all(user!.id) as { id: number; created_at: string; status: string; total: number }[];
+        return page(`<h1>My Orders</h1>${os.length ? `<ul>${os.map((o) => `<li><a href="/orders/${o.id}">Order #${o.id}</a> ${esc(o.created_at.slice(0, 10))} ${money(o.total)} ${esc(o.status)}</li>`).join("")}</ul>` : "<p>No Orders yet.</p>"}<p><a href="/">Keep shopping</a></p>`);
+      }
       const order = pathname.match(/^\/orders\/(\d+)$/);
       if (order) {
         const o = db.prepare("SELECT id, address, status FROM orders WHERE id = ? AND user_id = ?").get(Number(order[1]), user!.id) as { id: number; address: string; status: string } | undefined;
